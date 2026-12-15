@@ -11,14 +11,11 @@ env:
   SCHEDULED_REPORTS_COLLECTION: docintelScheduledReports
   CHECKPOINTS_COLLECTION: docintelCheckpoints
   CHECKPOINT_WRITES_COLLECTION: docintelCheckpointWrites
-
 security:
   dataClassification: "Internal"
   dataDesignation: ["MI"]
-
 ownership:
   driEmail: mehar.grewal@mongodb.com
-
 envSecrets:
   MONGODB_URI: document-intelligence-bian
   DATABASE_NAME: document-intelligence-bian
@@ -49,9 +46,12 @@ envSecrets:
   CHUNK_SIZE: document-intelligence-bian
   CHUNK_OVERLAP: document-intelligence-bian
   NODE_ENV: document-intelligence-bian
-
 serviceAccount:
   enabled: true
   irsa:
     accountId: "275662791714"
     roleName: "kanopy-prod-cicd-irsa"
+# Tag is rewritten by the staging pipeline's update-image-tag step after each promotion.
+image:
+  repository: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/document-intelligence
+  tag: prod-78226d3-52
