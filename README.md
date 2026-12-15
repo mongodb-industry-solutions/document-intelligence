@@ -413,8 +413,8 @@ The reporting system generates weekly industry reports by leveraging MongoDB's s
 │   ├── 5_part2_agentic_rag_pattern_explanation.png
 │   └── 6_part3_scheduled_reports.png
 │
-├── environments/                 # Environment Configs
-│   ├── prod.yaml               # Production config
+├── environment/                  # Environment Configs
+│   ├── production.yaml         # Production config
 │   └── staging.yaml            # Staging config
 │
 ├── docker-compose.yml          # Docker services
