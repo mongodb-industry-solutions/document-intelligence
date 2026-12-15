@@ -27,6 +27,25 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def content_to_text(content: Any) -> str:
+    """Flatten message content to plain text.
+
+    Sonnet 5 returns a list of content blocks (including `thinking` blocks)
+    instead of a string; keep only the `text` blocks.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return str(content) if content is not None else ""
+
+
 class RAGState(MessagesState):
     """Extended state that tracks rewrite iterations to cap Bedrock API costs."""
     rewrite_count: int
@@ -182,7 +201,7 @@ Be helpful, accurate, and provide expertise in {persona.get('specialization', 'd
             .invoke(messages_with_system)
         )
         
-        logger.info(f"🤖 LLM Response: {response.content[:200]}...")
+        logger.info(f"🤖 LLM Response: {content_to_text(response.content)[:200]}...")
         logger.info(f"🤖 Tool calls: {getattr(response, 'tool_calls', [])}")
         
         return {"messages": [response]}
@@ -340,7 +359,7 @@ class QueryRewriterNode:
         
         # Generate improved question
         response = self.llm.invoke([{"role": "user", "content": prompt}])
-        improved_question = response.content.strip()
+        improved_question = content_to_text(response.content).strip()
         
         logger.info(f"Original: {question}")
         logger.info(f"Rewritten: {improved_question}")
@@ -863,6 +882,7 @@ class AgenticRAGQandA:
                     logger.warning(f"⚠️ Error processing message {i}: {e}")
                     continue
             
+            answer = content_to_text(answer) or "I apologize, but I couldn't generate a proper response."
             logger.info(f"📝 Extracted answer: {answer[:100]}...")
             
             # Get citations from the last retrieval
