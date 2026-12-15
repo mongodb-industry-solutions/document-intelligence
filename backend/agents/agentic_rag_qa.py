@@ -860,22 +860,22 @@ class AgenticRAGQandA:
                     
                     # Handle LangChain AIMessage objects
                     if hasattr(message, 'type') and message.type == "ai":
-                        answer = message.content
+                        answer = content_to_text(message.content)
                         logger.info(f"✅ Found AI message with content: {answer[:100]}...")
                         break
                     # Handle messages with role attribute
                     elif hasattr(message, 'role') and message.role == "assistant":
-                        answer = message.content
+                        answer = content_to_text(message.content)
                         logger.info(f"✅ Found assistant message with content: {answer[:100]}...")
                         break
                     # Handle dictionary messages
                     elif isinstance(message, dict) and message.get("role") == "assistant":
-                        answer = message.get("content", answer)
+                        answer = content_to_text(message.get("content", answer))
                         logger.info(f"✅ Found dict assistant message with content: {answer[:100]}...")
                         break
                     # Handle any other message types that might have content
                     elif hasattr(message, 'content'):
-                        answer = message.content
+                        answer = content_to_text(message.content)
                         logger.info(f"✅ Found message with content attribute: {answer[:100]}...")
                         break
                 except Exception as e:
