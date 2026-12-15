@@ -54,4 +54,4 @@ serviceAccount:
 # Tag is rewritten by the staging pipeline's update-image-tag step after each promotion.
 image:
   repository: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/document-intelligence
-  tag: prod-58498ed-47
+  tag: prod-78226d3-52
