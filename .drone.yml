@@ -1,3 +1,54 @@
+# Backend-only layout: the backend is the main container (port 8080).
+# Flow: PR to staging/main -> secret scan + dependency scan + build check (no push, no deploy)
+#       staging push -> build -> deploy staging -> retag prod image
+#       -> commit new tag to environment/production.yaml -> main push deploys prod.
+---
+kind: pipeline
+type: kubernetes
+name: validate-pr
+
+trigger:
+  event:
+    - pull_request
+  branch:
+    - staging
+    - main
+
+steps:
+  # Security gates run on every PR regardless of which files changed.
+  - name: secret-scan
+    image: zricethezav/gitleaks:latest
+    commands:
+      - gitleaks detect --source . --verbose
+    when:
+      event:
+        - pull_request
+
+  - name: dependency-scan
+    image: ghcr.io/aquasecurity/trivy:0.77.0
+    commands:
+      - trivy fs --severity CRITICAL --exit-code 1 .
+    when:
+      event:
+        - pull_request
+
+  # Build check only verifies the image builds (no_push); it runs when the touched files affect that image.
+  - name: build-check-backend
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/document-intelligence
+      dockerfile: Dockerfile.backend
+      context: .
+    when:
+      event:
+        - pull_request
+      paths:
+        include:
+          - "backend/**"
+          - "Dockerfile.backend"
+
 ---
 kind: pipeline
 type: kubernetes
@@ -6,18 +57,32 @@ name: staging
 trigger:
   branch:
     - staging
+  event:
+    - push
+  paths:
+    exclude:
+      - README.md
+      - README-demo.md
+      - KANOPY_DEPLOYMENT_README.md
+      - THIRD-PARTY-NOTICES.md
+      - .gitignore
+      - EXAMPLE.env
+      - LICENSE
+      - cloud-cost-tracking.md
 
 steps:
+  # Step 1: Build and publish the image
   - name: publish-backend
     image: plugins/kaniko-ecr
     settings:
       create_repository: true
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
       repo: industrysolutions/document-intelligence
-      tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
-        - latest
       dockerfile: Dockerfile.backend
+      context: .
+      tags:
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}
+        - latest
       access_key:
         from_secret: ecr_access_key
       secret_key:
@@ -26,7 +91,8 @@ steps:
       event:
         - push
 
-  - name: deploy-backend-staging
+  # Step 2: Deploy
+  - name: deploy-staging
     image: public.ecr.aws/kanopy/drone-helm:v3
     settings:
       chart: mongodb/web-app
@@ -34,12 +100,14 @@ steps:
       add_repos: [mongodb=https://10gen.github.io/helm-charts]
       namespace: industrysolutions
       release: document-intelligence
+      values_files: ["environment/staging.yaml"]
       values:
-        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}"
+        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
         - "image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/document-intelligence"
         - "ingress.enabled=true"
         - "ingress.hosts[0]=document-intelligence.industrysolutions.staging.corp.mongodb.com"
         - "mesh.enabled=true"
+        # Reduced defaults for demos - increase if OOMKilled
         - "resources.limits.cpu=500m"
         - "resources.limits.memory=512Mi"
         - "resources.requests.cpu=100m"
@@ -47,39 +115,199 @@ steps:
       api_server: https://api.staging.corp.mongodb.com
       kubernetes_token:
         from_secret: staging_kubernetes_token
-      values_files: [ "environments/staging.yaml" ]
     when:
       event:
         - push
+
+  # Step 3: Retag the staging image for prod
+  - name: retag-image-for-prod
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
+        from_secret: ecr_access_key
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: ecr_secret_key
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -e
+        NAME="industrysolutions/document-intelligence"
+        QA_TAG="git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+        PROD_TAG="prod-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+
+        MANIFEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$QA_TAG" --query 'images[0].imageManifest' --output text)
+        if [ -z "$MANIFEST" ] || [ "$MANIFEST" = "None" ]; then
+          echo "❌ Image $NAME:$QA_TAG not found in ECR"
+          exit 1
+        fi
+        aws ecr put-image --repository-name "$NAME" --image-tag "$PROD_TAG" --image-manifest "$MANIFEST" >/dev/null 2>&1 || echo "⚠️  $NAME:$PROD_TAG already exists (ok)"
+        echo "✅ Retagged $NAME:$QA_TAG as $PROD_TAG"
+    when:
+      event:
+        - push
+
+  # Step 4: Record the prod tag in the prod manifest.
+  # The GitHub App token is minted here, right before the push, and revoked
+  # on exit, so earlier steps (third-party plugin images) never see it.
+  - name: update-image-tag
+    image: alpine/git:latest
+    environment:
+      GIT_APP_ID:
+        from_secret: git_app_id
+      GIT_APP_PRIVATE_KEY:
+        from_secret: git_app_private_key
+    commands:
+      - apk add --no-cache yq openssl jq curl
+      - |
+        set -euo pipefail
+
+        GH_API="https://api.github.com"
+        API="$GH_API/repos/${DRONE_REPO}"
+        TOKEN=""
+        PR_BRANCH=""
+        revoke_token() {
+          # Remove the temporary branch if the step failed before the merge cleanup
+          if [ -n "$TOKEN" ] && [ -n "$PR_BRANCH" ]; then
+            curl -s -o /dev/null -X DELETE \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$API/git/refs/heads/$PR_BRANCH" || true
+          fi
+          if [ -n "$TOKEN" ]; then
+            curl -s -o /dev/null -w "Token revoked (HTTP %{http_code})\n" -X DELETE \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GH_API/installation/token" || true
+          fi
+          rm -f /tmp/key.pem
+        }
+        trap revoke_token EXIT
+
+        printf '%s\n' "$GIT_APP_PRIVATE_KEY" > /tmp/key.pem
+        chmod 600 /tmp/key.pem
+
+        b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+        NOW=$(date +%s)
+        HEADER=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+        PAYLOAD=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$GIT_APP_ID" | b64url)
+        SIG=$(printf '%s' "$HEADER.$PAYLOAD" | openssl dgst -sha256 -sign /tmp/key.pem -binary | b64url)
+        JWT="$HEADER.$PAYLOAD.$SIG"
+        rm -f /tmp/key.pem
+
+        INSTALLATION_ID=$(curl -sf \
+          -H "Authorization: Bearer $JWT" \
+          -H "Accept: application/vnd.github+json" \
+          "$GH_API/repos/${DRONE_REPO}/installation" | jq -r .id)
+
+        # Scope the token to this repo: contents (push branch, merge) + pull_requests (open PR)
+        REPO_NAME=$(printf '%s' "${DRONE_REPO}" | cut -d/ -f2)
+        BODY=$(jq -nc --arg r "$REPO_NAME" '{repositories: [$r], permissions: {contents: "write", pull_requests: "write"}}')
+        TOKEN=$(curl -sf -X POST \
+          -H "Authorization: Bearer $JWT" \
+          -H "Accept: application/vnd.github+json" \
+          -d "$BODY" \
+          "$GH_API/app/installations/$INSTALLATION_ID/access_tokens" | jq -r .token)
+        case "$TOKEN" in
+          ghs_*) echo "✅ Repo-scoped token minted" ;;
+          *) TOKEN=""; echo "❌ Failed to mint GitHub App token"; exit 1 ;;
+        esac
+
+        NEW_TAG="prod-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+        export NEW_TAG
+        BASE="${DRONE_COMMIT_BRANCH}"
+        BRANCH="promote/$NEW_TAG"
+        MANIFEST_FILE="environment/production.yaml"
+        TITLE="Promote document-intelligence $NEW_TAG [CI SKIP]"
+
+        ghapi() {
+          curl -s -H "Authorization: Bearer $TOKEN" \
+               -H "Accept: application/vnd.github+json" "$@"
+        }
+
+        # 1. Create the tag-bump commit on a temporary branch.
+        # Clone outside the shared workspace so the token-bearing .git/config
+        # disappears with this container
+        git clone "https://x-access-token:$TOKEN@github.com/${DRONE_REPO}.git" /tmp/repo
+        cd /tmp/repo
+        git config --global user.name  "CI[bot]"
+        git config --global user.email "CI[bot]@users.noreply.github.com"
+        git checkout "$BASE"
+        git checkout -b "$BRANCH"
+
+        yq -i '.image.tag = strenv(NEW_TAG)' $MANIFEST_FILE
+
+        if git diff --quiet; then
+          echo "No changes — image tag already up to date"
+          exit 0
+        fi
+        git add $MANIFEST_FILE
+        git commit -m "$TITLE" $MANIFEST_FILE
+        git push origin "$BRANCH"
+        PR_BRANCH="$BRANCH"
+
+        # 2. Open the PR
+        jq -n --arg title "$TITLE" --arg head "$BRANCH" --arg base "$BASE" \
+              --arg body "Automated promotion of the staging image. Build: ${DRONE_BUILD_LINK}" \
+              '{title:$title, head:$head, base:$base, body:$body}' > /tmp/pr.json
+        STATUS=$(ghapi -o /tmp/pr-resp.json -w '%{http_code}' -X POST "$API/pulls" -d @/tmp/pr.json)
+        if [ "$STATUS" != "201" ]; then
+          echo "❌ Failed to create PR (HTTP $STATUS)"; cat /tmp/pr-resp.json; exit 1
+        fi
+        PR=$(jq -r .number /tmp/pr-resp.json)
+        echo "Opened PR #$PR: $(jq -r .html_url /tmp/pr-resp.json)"
+
+        # 3. Wait for GitHub to compute mergeability (null = still computing)
+        MERGEABLE=null
+        for i in $(seq 1 12); do
+          MERGEABLE=$(ghapi "$API/pulls/$PR" | jq -r .mergeable)
+          [ "$MERGEABLE" != "null" ] && break
+          sleep 5
+        done
+        if [ "$MERGEABLE" != "true" ]; then
+          echo "❌ PR #$PR is not mergeable (mergeable=$MERGEABLE), e.g. a conflict"; exit 1
+        fi
+
+        # 4. Squash-merge as the app. GitHub signs the squash commit,
+        #    and the commit title keeps [CI SKIP].
+        jq -n --arg t "$TITLE" '{merge_method:"squash", commit_title:$t}' > /tmp/merge.json
+        STATUS=$(ghapi -o /tmp/merge-resp.json -w '%{http_code}' -X PUT "$API/pulls/$PR/merge" -d @/tmp/merge.json)
+        if [ "$STATUS" != "200" ]; then
+          echo "❌ Merge blocked (HTTP $STATUS):"; cat /tmp/merge-resp.json
+          echo "Check the ruleset's required approvals and the app's bypass mode."
+          exit 1
+        fi
+        echo "✅ Merged PR #$PR into $BASE"
+
+        # 5. Clean up the temporary branch (the EXIT trap handles failures)
+        ghapi -X DELETE "$API/git/refs/heads/$BRANCH" > /dev/null || true
+        PR_BRANCH=""
+    when:
+      event:
+        - push
+
 ---
 kind: pipeline
 type: kubernetes
-name: prod
+name: production
 
 trigger:
   branch:
     - main
+  event:
+    - push
+  paths:
+    exclude:
+      - README.md
+      - README-demo.md
+      - KANOPY_DEPLOYMENT_README.md
+      - THIRD-PARTY-NOTICES.md
+      - .gitignore
+      - EXAMPLE.env
+      - LICENSE
+      - cloud-cost-tracking.md
 
 steps:
-  - name: publish-backend
-    image: plugins/kaniko-ecr
-    settings:
-      create_repository: true
-      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
-      repo: industrysolutions/document-intelligence-bian
-      tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
-        - latest
-      dockerfile: Dockerfile.backend
-      access_key:
-        from_secret: ecr_access_key
-      secret_key:
-        from_secret: ecr_secret_key
-    when:
-      event:
-        - push
-
-  - name: deploy-backend-prod
+  - name: deploy-prod
     image: public.ecr.aws/kanopy/drone-helm:v3
     settings:
       chart: mongodb/web-app
@@ -87,20 +315,21 @@ steps:
       add_repos: [mongodb=https://10gen.github.io/helm-charts]
       namespace: industrysolutions
       release: document-intelligence-bian-prod
+      values_files: ["environment/production.yaml"]
       values:
-        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}"
-        - "image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/document-intelligence-bian"
         - "ingress.enabled=true"
         - "ingress.hosts[0]=document-intelligence-bian.industrysolutions.prod.corp.mongodb.com"
         - "mesh.enabled=true"
         - "resources.limits.cpu=500m"
         - "resources.limits.memory=512Mi"
-        - "resources.requests.cpu=100m"
+        - "resources.requests.cpu=150m"
         - "resources.requests.memory=256Mi"
       api_server: https://api.prod.corp.mongodb.com
       kubernetes_token:
         from_secret: prod_kubernetes_token
-      values_files: [ "environments/prod.yaml" ]
     when:
       event:
         - push
+      paths:
+        include:
+          - "environment/production.yaml"
