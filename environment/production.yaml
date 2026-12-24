@@ -51,7 +51,7 @@ serviceAccount:
   irsa:
     accountId: "275662791714"
     roleName: "kanopy-prod-cicd-irsa"
-# Tag is rewritten by the staging pipeline's update-image-tag step after each promotion.
+# Tag is set in the production build from main's tree hash; do not edit.
 image:
   repository: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/document-intelligence
-  tag: prod-78226d3-52
+  tag: set-by-pipeline
