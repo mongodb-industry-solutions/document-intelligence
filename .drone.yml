@@ -123,7 +123,7 @@ steps:
         from_secret: staging_kubernetes_token
     commands:
       - |
-        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --insecure-skip-tls-verify --namespace=industrysolutions"
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --namespace=industrysolutions"
         if ! $K rollout status deployment/document-intelligence-web-app --timeout=300s; then
           echo "❌ Staging rollout did not complete"
           $K get pods -l app.kubernetes.io/instance=document-intelligence -o wide || true
