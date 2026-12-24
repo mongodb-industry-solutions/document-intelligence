@@ -1,7 +1,7 @@
 # Backend-only layout: the backend is the main container (port 8080).
 # Flow: PR to staging/main -> secret scan + dependency scan + build check (no push, no deploy)
-#       staging push -> build -> deploy staging -> retag prod image
-#       -> commit new tag to environment/production.yaml -> main push deploys prod.
+#       staging push -> build -> deploy staging -> retag image as prod-tree-<tree hash of the commit>
+#       main push -> find the image for main's tree hash -> deploy prod (none found: fail).
 ---
 kind: pipeline
 type: kubernetes
@@ -54,22 +54,18 @@ kind: pipeline
 type: kubernetes
 name: staging
 
+# One staging run at a time: runs share one staging release.
+concurrency:
+  limit: 1
+
 trigger:
   branch:
     - staging
   event:
     - push
-  paths:
-    exclude:
-      - README.md
-      - README-demo.md
-      - KANOPY_DEPLOYMENT_README.md
-      - THIRD-PARTY-NOTICES.md
-      - .gitignore
-      - EXAMPLE.env
-      - LICENSE
-      - cloud-cost-tracking.md
 
+# No paths filter: every commit changes the tree hash, so every commit needs
+# its own image or the release to main finds none.
 steps:
   # Step 1: Build and publish the image
   - name: publish-backend
@@ -119,7 +115,42 @@ steps:
       event:
         - push
 
-  # Step 3: Retag the staging image for prod
+  # An image that cannot start must not get a prod tag.
+  - name: wait-for-staging-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      STAGING_KUBE_TOKEN:
+        from_secret: staging_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --insecure-skip-tls-verify --namespace=industrysolutions"
+        if ! $K rollout status deployment/document-intelligence-web-app --timeout=300s; then
+          echo "❌ Staging rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=document-intelligence -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Staging rollout complete"
+    when:
+      event:
+        - push
+
+  # Step 3: Name the prod tag after the built files. The tree hash survives the
+  # merge into main, so the production pipeline can derive the same tag.
+  - name: compute-prod-tag
+    image: alpine/git:latest
+    commands:
+      - |
+        set -eu
+        # Assign first: inside echo, a git failure would be ignored.
+        TREE=$(git rev-parse 'HEAD^{tree}')
+        echo "prod-tree-$TREE" > .image-tag
+        cat .image-tag
+    when:
+      event:
+        - push
+
+  # Step 4: Retag the staging image for prod
   - name: retag-image-for-prod
     image: amazon/aws-cli:latest
     environment:
@@ -133,154 +164,27 @@ steps:
         set -e
         NAME="industrysolutions/document-intelligence"
         QA_TAG="git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
-        PROD_TAG="prod-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+        PROD_TAG=$(cat .image-tag)
 
         MANIFEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$QA_TAG" --query 'images[0].imageManifest' --output text)
         if [ -z "$MANIFEST" ] || [ "$MANIFEST" = "None" ]; then
           echo "❌ Image $NAME:$QA_TAG not found in ECR"
           exit 1
         fi
-        aws ecr put-image --repository-name "$NAME" --image-tag "$PROD_TAG" --image-manifest "$MANIFEST" >/dev/null 2>&1 || echo "⚠️  $NAME:$PROD_TAG already exists (ok)"
-        echo "✅ Retagged $NAME:$QA_TAG as $PROD_TAG"
-    when:
-      event:
-        - push
-
-  # Step 4: Record the prod tag in the prod manifest.
-  # The GitHub App token is minted here, right before the push, and revoked
-  # on exit, so earlier steps (third-party plugin images) never see it.
-  - name: update-image-tag
-    image: alpine/git:latest
-    environment:
-      GIT_APP_ID:
-        from_secret: git_app_id
-      GIT_APP_PRIVATE_KEY:
-        from_secret: git_app_private_key
-    commands:
-      - apk add --no-cache yq openssl jq curl
-      - |
-        set -euo pipefail
-
-        GH_API="https://api.github.com"
-        API="$GH_API/repos/${DRONE_REPO}"
-        TOKEN=""
-        PR_BRANCH=""
-        revoke_token() {
-          # Remove the temporary branch if the step failed before the merge cleanup
-          if [ -n "$TOKEN" ] && [ -n "$PR_BRANCH" ]; then
-            curl -s -o /dev/null -X DELETE \
-              -H "Authorization: Bearer $TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$API/git/refs/heads/$PR_BRANCH" || true
-          fi
-          if [ -n "$TOKEN" ]; then
-            curl -s -o /dev/null -w "Token revoked (HTTP %{http_code})\n" -X DELETE \
-              -H "Authorization: Bearer $TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$GH_API/installation/token" || true
-          fi
-          rm -f /tmp/key.pem
-        }
-        trap revoke_token EXIT
-
-        printf '%s\n' "$GIT_APP_PRIVATE_KEY" > /tmp/key.pem
-        chmod 600 /tmp/key.pem
-
-        b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-        NOW=$(date +%s)
-        HEADER=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
-        PAYLOAD=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((NOW-60)) $((NOW+540)) "$GIT_APP_ID" | b64url)
-        SIG=$(printf '%s' "$HEADER.$PAYLOAD" | openssl dgst -sha256 -sign /tmp/key.pem -binary | b64url)
-        JWT="$HEADER.$PAYLOAD.$SIG"
-        rm -f /tmp/key.pem
-
-        INSTALLATION_ID=$(curl -sf \
-          -H "Authorization: Bearer $JWT" \
-          -H "Accept: application/vnd.github+json" \
-          "$GH_API/repos/${DRONE_REPO}/installation" | jq -r .id)
-
-        # Scope the token to this repo: contents (push branch, merge) + pull_requests (open PR)
-        REPO_NAME=$(printf '%s' "${DRONE_REPO}" | cut -d/ -f2)
-        BODY=$(jq -nc --arg r "$REPO_NAME" '{repositories: [$r], permissions: {contents: "write", pull_requests: "write"}}')
-        TOKEN=$(curl -sf -X POST \
-          -H "Authorization: Bearer $JWT" \
-          -H "Accept: application/vnd.github+json" \
-          -d "$BODY" \
-          "$GH_API/app/installations/$INSTALLATION_ID/access_tokens" | jq -r .token)
-        case "$TOKEN" in
-          ghs_*) echo "✅ Repo-scoped token minted" ;;
-          *) TOKEN=""; echo "❌ Failed to mint GitHub App token"; exit 1 ;;
-        esac
-
-        NEW_TAG="prod-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
-        export NEW_TAG
-        BASE="${DRONE_COMMIT_BRANCH}"
-        BRANCH="promote/$NEW_TAG"
-        MANIFEST_FILE="environment/production.yaml"
-        TITLE="Promote document-intelligence $NEW_TAG [CI SKIP]"
-
-        ghapi() {
-          curl -s -H "Authorization: Bearer $TOKEN" \
-               -H "Accept: application/vnd.github+json" "$@"
-        }
-
-        # 1. Create the tag-bump commit on a temporary branch.
-        # Clone outside the shared workspace so the token-bearing .git/config
-        # disappears with this container
-        git clone "https://x-access-token:$TOKEN@github.com/${DRONE_REPO}.git" /tmp/repo
-        cd /tmp/repo
-        git config --global user.name  "CI[bot]"
-        git config --global user.email "CI[bot]@users.noreply.github.com"
-        git checkout "$BASE"
-        git checkout -b "$BRANCH"
-
-        yq -i '.image.tag = strenv(NEW_TAG)' $MANIFEST_FILE
-
-        if git diff --quiet; then
-          echo "No changes — image tag already up to date"
-          exit 0
+        if ! OUT=$(aws ecr put-image --repository-name "$NAME" --image-tag "$PROD_TAG" --image-manifest "$MANIFEST" 2>&1); then
+          case "$OUT" in
+            *AlreadyExistsException*) echo "⚠️  $NAME:$PROD_TAG already exists, checking its digest" ;;
+            *) echo "$OUT"; exit 1 ;;
+          esac
         fi
-        git add $MANIFEST_FILE
-        git commit -m "$TITLE" $MANIFEST_FILE
-        git push origin "$BRANCH"
-        PR_BRANCH="$BRANCH"
-
-        # 2. Open the PR
-        jq -n --arg title "$TITLE" --arg head "$BRANCH" --arg base "$BASE" \
-              --arg body "Automated promotion of the staging image. Build: ${DRONE_BUILD_LINK}" \
-              '{title:$title, head:$head, base:$base, body:$body}' > /tmp/pr.json
-        STATUS=$(ghapi -o /tmp/pr-resp.json -w '%{http_code}' -X POST "$API/pulls" -d @/tmp/pr.json)
-        if [ "$STATUS" != "201" ]; then
-          echo "❌ Failed to create PR (HTTP $STATUS)"; cat /tmp/pr-resp.json; exit 1
-        fi
-        PR=$(jq -r .number /tmp/pr-resp.json)
-        echo "Opened PR #$PR: $(jq -r .html_url /tmp/pr-resp.json)"
-
-        # 3. Wait for GitHub to compute mergeability (null = still computing)
-        MERGEABLE=null
-        for i in $(seq 1 12); do
-          MERGEABLE=$(ghapi "$API/pulls/$PR" | jq -r .mergeable)
-          [ "$MERGEABLE" != "null" ] && break
-          sleep 5
-        done
-        if [ "$MERGEABLE" != "true" ]; then
-          echo "❌ PR #$PR is not mergeable (mergeable=$MERGEABLE), e.g. a conflict"; exit 1
-        fi
-
-        # 4. Squash-merge as the app. GitHub signs the squash commit,
-        #    and the commit title keeps [CI SKIP].
-        jq -n --arg t "$TITLE" '{merge_method:"squash", commit_title:$t}' > /tmp/merge.json
-        STATUS=$(ghapi -o /tmp/merge-resp.json -w '%{http_code}' -X PUT "$API/pulls/$PR/merge" -d @/tmp/merge.json)
-        if [ "$STATUS" != "200" ]; then
-          echo "❌ Merge blocked (HTTP $STATUS):"; cat /tmp/merge-resp.json
-          echo "Check the ruleset's required approvals and the app's bypass mode."
+        # With immutable tags, an existing prod tag can point to an earlier build of this tree.
+        QA_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$QA_TAG" --query 'images[0].imageId.imageDigest' --output text)
+        PROD_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$PROD_TAG" --query 'images[0].imageId.imageDigest' --output text)
+        if [ "$PROD_DIGEST" != "$QA_DIGEST" ]; then
+          echo "❌ $NAME:$PROD_TAG is $PROD_DIGEST, but this build's image is $QA_DIGEST"
           exit 1
         fi
-        echo "✅ Merged PR #$PR into $BASE"
-
-        # 5. Clean up the temporary branch (the EXIT trap handles failures)
-        ghapi -X DELETE "$API/git/refs/heads/$BRANCH" > /dev/null || true
-        PR_BRANCH=""
+        echo "✅ Retagged $NAME:$QA_TAG as $PROD_TAG"
     when:
       event:
         - push
@@ -289,6 +193,10 @@ steps:
 kind: pipeline
 type: kubernetes
 name: production
+
+# One release at a time, so an older one cannot finish after a newer one.
+concurrency:
+  limit: 1
 
 trigger:
   branch:
@@ -307,6 +215,45 @@ trigger:
       - cloud-cost-tracking.md
 
 steps:
+  # Edit production.yaml in the build workspace only; it is never committed.
+  - name: set-prod-image
+    image: alpine/git:latest
+    commands:
+      - apk add --no-cache yq
+      - |
+        set -eu
+        TAG="prod-tree-$(git rev-parse 'HEAD^{tree}')"
+        echo "$TAG" > .image-tag
+        export TAG
+        yq -i '.image.tag = strenv(TAG)' environment/production.yaml
+    when:
+      event:
+        - push
+
+  # Stop before Helm if the image was never built and deployed on staging.
+  - name: verify-prod-image
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
+        from_secret: ecr_access_key
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: ecr_secret_key
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -eu
+        TAG=$(cat .image-tag)
+        NAME="industrysolutions/document-intelligence"
+        DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$TAG" --query 'images[0].imageId.imageDigest' --output text)
+        if [ -z "$DIGEST" ] || [ "$DIGEST" = "None" ]; then
+          echo "❌ No staging image $NAME:$TAG. Check the staging pipeline, then restart this build."
+          exit 1
+        fi
+        echo "✅ $NAME:$TAG $DIGEST"
+    when:
+      event:
+        - push
+
   - name: deploy-prod
     image: public.ecr.aws/kanopy/drone-helm:v3
     settings:
@@ -330,6 +277,23 @@ steps:
     when:
       event:
         - push
-      paths:
-        include:
-          - "environment/production.yaml"
+
+  # Helm returns before the pods are ready, so a green build needs this wait.
+  - name: wait-for-prod-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      PROD_KUBE_TOKEN:
+        from_secret: prod_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.prod.corp.mongodb.com --token=$PROD_KUBE_TOKEN --namespace=industrysolutions"
+        if ! $K rollout status deployment/document-intelligence-bian-prod-web-app --timeout=300s; then
+          echo "❌ Production rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=document-intelligence-bian-prod -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Production rollout complete"
+    when:
+      event:
+        - push
